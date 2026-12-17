@@ -33,7 +33,7 @@ The motivating query contest|competition|compete|bet|prize currently searches fo
 | id:15985 | Exact message number |
 | /sav.*bytes/i | Explicit regular expression |
 
-Precedence: parentheses, unary NOT/exclusion, AND (including implicit AND), OR. Recognize uppercase Boolean operators; ordinary lowercase words remain search terms. Provide quoted literals and escapes. Document tokenization of hyphenated names, punctuation and technical terms such as Z80 and $FF; retain literal substring mode for exact legacy behavior. Consider pipe as an OR alias in advanced mode and explicit regex mode for bare regex expressions. Unknown fields, malformed dates, unmatched quotes or parentheses, and invalid regex produce a helpful syntax error, not zero results. Scope phrase/regex evaluation to individual fields; AND can match across fields of one message, never across separate messages in a thread.
+Precedence: parentheses, unary NOT/exclusion, AND (including implicit AND), OR. Recognize Boolean operators case-insensitively; quote operator words to search literally. Provide quoted literals and escapes. Document tokenization of hyphenated names, punctuation and technical terms such as Z80 and $FF; retain literal substring mode for exact legacy behavior. Consider pipe as an OR alias in advanced mode and explicit regex mode for bare regex expressions. Unknown fields, malformed dates, unmatched quotes or parentheses, and invalid regex produce a helpful syntax error, not zero results. Scope phrase/regex evaluation to individual fields; AND can match across fields of one message, never across separate messages in a thread.
 
 ## Implementation sequence
 
@@ -60,3 +60,7 @@ Precedence: parentheses, unary NOT/exclusion, AND (including implicit AND), OR. 
 ## Delivery boundaries
 
 Planning PR only. Implementation starts after review of query semantics and phases. New files proposed: search-query.js, search-engine.js, search-worker.js, tests/*.test.mjs. Existing archive.js, archive.css and index.html are integration points. Preserve existing sprint and technical debt documents; add a reference to this plan in the sprint document. The current native-software baseline is unrelated to BAGIO search and remains untouched.
+
+## Mobile responsiveness increment — v20261216-0003
+
+Default search debounce 1000 ms, persisted Settings choices 250–1500 ms. Enter executes immediately; clearing restores browse mode immediately. IME composition defers execution. Pending edits retain previous results; obsolete jobs are cancelled by generation and AbortController. Worker owns full metadata/body matching and chunk cache; main thread receives batched IDs, excerpts and progress. Multiple positive terms are highlighted in excerpts. Metadata-only searches also use the worker. Worker failure is reported explicitly. Wildcards, bounded regex, relevance and URL persistence remain pending. Qualification: run Node tests and verify mobile typing, Enter, clear, delay persistence, rapid cancellation, body toggle, missing chunks, threaded and flat results. No browser or deployment qualification claimed.
