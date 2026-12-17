@@ -1,11 +1,15 @@
 // Filename: archive.js
-// Version: v20261216-0002
-import { parseQuery, positiveTerms, requiresBody } from './search-query.mjs?v=20261216-0002';
-import { evaluateQuery } from './search-engine.mjs?v=20261216-0002';
+// Version: v20261216-0003
+import { parseQuery, requiresBody } from './search-query.mjs?v=20261216-0003';
 
 "use strict";
 
 const DEFAULT_PAGE_SIZE = 100;
+const DEFAULT_SEARCH_DELAY = 1000;
+const SEARCH_DELAYS = [250,500,750,1000,1250,1500];
+let searchTimer = null;
+let searchWorker = null;
+let searchRenderTimer = null;
 const BODY_SEARCH_BATCH_SIZE = 6;
 const SETTINGS_KEY = "bally-alley-archive-settings";
 const bodyChunkCache = new Map();
@@ -41,6 +45,7 @@ const state = {
   peopleEntityFilter: null,
   previewNumber: null,
   searchBodies: true,
+  searchDelay: DEFAULT_SEARCH_DELAY,
   bodySearchMatches: new Set(),
   searchAst: null,
   searchError: '',
@@ -91,6 +96,7 @@ const elements = {
   pageSizeSetting: document.querySelector("#pageSizeSetting"),
   threadedSetting: document.querySelector("#threadedSetting"),
   bodySearchSetting: document.querySelector("#bodySearchSetting"),
+  searchDelaySetting: document.querySelector("#searchDelaySetting"),
   messageDialog: document.querySelector("#messageDialog"),
   messageDialogSubject: document.querySelector("#messageDialogSubject"),
   messageDialogSender: document.querySelector("#messageDialogSender"),
@@ -138,6 +144,8 @@ function loadSettings() {
     : DEFAULT_PAGE_SIZE;
 
   state.pageSize = pageSize;
+  state.searchDelay = SEARCH_DELAYS.includes(Number(settings.searchDelay)) ? Number(settings.searchDelay) : DEFAULT_SEARCH_DELAY;
+  elements.searchDelaySetting.value = String(state.searchDelay);
   state.threaded = settings.threaded !== false;
   state.searchBodies = settings.searchBodies !== false;
   elements.pageSizeSetting.value = String(pageSize);
@@ -153,6 +161,7 @@ function saveSettings() {
         pageSize: state.pageSize,
         threaded: state.threaded,
         searchBodies: state.searchBodies,
+        searchDelay: state.searchDelay,
       }),
     );
   } catch {
@@ -400,19 +409,28 @@ function buildBodySearchSnippet(body, query) {
 function searchMatchSnippet(text, query) {
   const snippet = document.createElement("div");
   snippet.className = "search-match-snippet";
-  const matchIndex = text.toLocaleLowerCase("en-US").indexOf(query);
-  if (matchIndex < 0) {
-    snippet.textContent = text;
-    return snippet;
+  const terms = (Array.isArray(query) ? query : [query]).filter(Boolean);
+  const lower = text.toLocaleLowerCase("en-US");
+  const ranges = [];
+  for (const term of terms) {
+    let index = 0;
+    while ((index = lower.indexOf(term,index)) >= 0) {
+      ranges.push([index,index+term.length]); index += term.length;
+    }
   }
-
-  const mark = document.createElement("mark");
-  mark.textContent = text.slice(matchIndex, matchIndex + query.length);
-  snippet.append(
-    document.createTextNode(text.slice(0, matchIndex)),
-    mark,
-    document.createTextNode(text.slice(matchIndex + query.length)),
-  );
+  ranges.sort((a,b)=>a[0]-b[0]||b[1]-a[1]);
+  const merged = [];
+  for (const range of ranges) {
+    const last = merged.at(-1);
+    if(last && range[0] <= last[1]) last[1] = Math.max(last[1],range[1]);
+    else merged.push(range);
+  }
+  let offset = 0;
+  for (const [start,end] of merged) {
+    snippet.append(document.createTextNode(text.slice(offset,start)));
+    const mark=document.createElement("mark");mark.textContent=text.slice(start,end);snippet.append(mark);offset=end;
+  }
+  snippet.append(document.createTextNode(text.slice(offset)));
   return snippet;
 }
 
@@ -434,52 +452,69 @@ function prepareSearch() {
   }
 }
 
-async function searchMessageBodies() {
-  const generation = ++bodySearchWork.generation;
-  prepareSearch();
-  const ast = state.searchAst;
-  if (!state.manifest || !state.searchBodies || state.view !== "messages" || !ast || state.searchError) {
-    setBodySearchProgress(false);
-    return;
-  }
-  const chunks = new Map();
-  for (const message of state.messages) {
-    // Definitive metadata-only matches or failures need no body download.
-    if (evaluateQuery(ast, message, undefined, true) !== null) continue;
-    if (!message.bodyChunk) { state.searchIncomplete++; continue; }
-    if (!chunks.has(message.bodyChunk)) chunks.set(message.bodyChunk, []);
-    chunks.get(message.bodyChunk).push(message);
-  }
-  const names = [...chunks.keys()];
-  const terms = positiveTerms(ast);
-  setBodySearchProgress(true, 0, names.length);
-  for (let index = 0; index < names.length; index += BODY_SEARCH_BATCH_SIZE) {
-    const batch = names.slice(index, index + BODY_SEARCH_BATCH_SIZE);
-    const results = await Promise.allSettled(batch.map(fetchBodyChunk));
-    if (generation !== bodySearchWork.generation) return;
-    for (let j = 0; j < results.length; j++) {
-      const result = results[j];
-      for (const message of chunks.get(batch[j])) {
-        if (result.status !== "fulfilled" || !Object.hasOwn(result.value ?? {}, message.number)) {
-          state.searchIncomplete++;
-          continue;
-        }
-        const body = result.value[message.number];
-        if (evaluateQuery(ast, message, body ?? "", true) === true) {
-          state.bodySearchMatches.add(Number(message.number));
-          const term = terms.find(t => String(body ?? "").replace(/\s+/g," ").toLocaleLowerCase("en-US").includes(t));
-          if (term) state.bodySearchSnippets.set(Number(message.number), {text:buildBodySearchSnippet(body, term),term});
-        }
-      }
+function cancelSearch() {
+  clearTimeout(searchTimer); searchTimer = null;
+  clearTimeout(searchRenderTimer); searchRenderTimer = null;
+  bodySearchWork.generation++;
+  searchWorker?.postMessage({type:"cancel"});
+  setBodySearchProgress(false);
+}
+
+function ensureSearchWorker() {
+  if (searchWorker) return searchWorker;
+  const worker = new Worker(new URL("./search-worker.mjs?v=20261216-0003", import.meta.url), {type:"module"});
+  worker.onmessage = ({data}) => {
+    if (data.id !== bodySearchWork.generation) return;
+    if (data.type === "error") {
+      state.searchError = "Search failed: " + data.message;
+      setBodySearchProgress(false); renderMessages(); return;
     }
-    setBodySearchProgress(true, Math.min(index + batch.length, names.length), names.length);
-    renderMessages();
-    await new Promise(resolve => requestAnimationFrame(resolve));
+    for (const id of data.matches || []) state.bodySearchMatches.add(id);
+    for (const [id,snippet] of data.snippets || []) state.bodySearchSnippets.set(id,snippet);
+    state.searchIncomplete = data.incomplete || 0;
+    setBodySearchProgress(data.type !== "done",data.processed,data.total);
+    if (data.type === "done") {
+      clearTimeout(searchRenderTimer); searchRenderTimer = null; renderMessages();
+    } else if (searchRenderTimer === null) {
+      searchRenderTimer = setTimeout(() => {
+        searchRenderTimer = null;
+        if (data.id === bodySearchWork.generation) renderMessages();
+      }, 200);
+    }
+  };
+  worker.onerror = () => {
+    if (searchWorker !== worker) return;
+    worker.terminate(); searchWorker = null;
+    state.searchError = "Search worker unavailable. Re-enter the query to retry.";
+    setBodySearchProgress(false);
+    if (state.view === "messages") renderMessages();
+  };
+  worker.postMessage({type:"init",messages:state.messages.map(({number,date,sender,senderName,senderAddress,subject,bodyChunk})=>({number,date,sender,senderName,senderAddress,subject,bodyChunk})),version:state.manifest.generatedAt});
+  searchWorker = worker;
+  return worker;
+}
+
+function searchMessageBodies() {
+  cancelSearch();
+  prepareSearch();
+  if (!state.manifest || state.view !== "messages" || !state.searchAst || state.searchError) return;
+  setBodySearchProgress(true);
+  try {
+    ensureSearchWorker().postMessage({type:"search",id:bodySearchWork.generation,ast:state.searchAst,includeBody:state.searchBodies});
+  } catch(error) {
+    state.searchError = "Search worker unavailable: " + error.message;
+    setBodySearchProgress(false);
   }
-  if (generation === bodySearchWork.generation) {
-    setBodySearchProgress(false, names.length, names.length);
-    renderMessages();
-  }
+}
+
+function applySearchInput() {
+  cancelSearch();
+  state.query = elements.search.value.trim();
+  if (state.view === "people") peopleNetwork.searchOpen = Boolean(state.query || state.peopleEntityFilter);
+  state.page = 1;
+  clearPreview();
+  searchMessageBodies();
+  render();
 }
 
 function filteredMessages() {
@@ -526,10 +561,7 @@ function filteredMessages() {
 
   if (state.query) {
     if (state.searchError || state.searchPrepared !== state.query) return [];
-    messages = messages.filter(message =>
-      evaluateQuery(state.searchAst, message, undefined, state.searchBodies) === true ||
-      (state.searchBodies && state.bodySearchMatches.has(Number(message.number)))
-    );
+    messages = messages.filter(message => state.bodySearchMatches.has(Number(message.number)));
   }
 
   return messages;
@@ -1009,7 +1041,7 @@ function appendSearchSnippet(cell, message) {
   const snippet = state.bodySearchSnippets.get(Number(message.number));
   if (state.searchBodies && snippet) {
     cell.append(
-      searchMatchSnippet(snippet.text, snippet.term),
+      searchMatchSnippet(snippet.text, snippet.terms),
     );
     return;
   }
@@ -1248,7 +1280,7 @@ function threadSummaryRow(thread) {
   );
   if (searchSnippetMessage) {
     const match = state.bodySearchSnippets.get(searchSnippetMessage.number);
-    const snippet = searchMatchSnippet(match.text, match.term);
+    const snippet = searchMatchSnippet(match.text, match.terms);
     if (searchSnippetMessage.number !== thread.root.number) {
       snippet.prepend(
         document.createTextNode(`#${searchSnippetMessage.number}: `),
@@ -2973,16 +3005,15 @@ async function loadArchive() {
 }
 
 elements.search.addEventListener("input", (event) => {
-  state.query = event.target.value.trim();
-  if (state.view === "people") {
-    peopleNetwork.searchOpen = Boolean(
-      state.query || state.peopleEntityFilter,
-    );
-  }
-  state.page = 1;
-  clearPreview();
-  searchMessageBodies();
-  render();
+  cancelSearch();
+  if (event.isComposing) return;
+  if (!event.target.value.trim()) { applySearchInput(); return; }
+  searchTimer = setTimeout(applySearchInput,state.searchDelay);
+});
+elements.search.addEventListener("compositionend", () => {
+  cancelSearch();
+  if (!elements.search.value.trim()) applySearchInput();
+  else searchTimer = setTimeout(applySearchInput,state.searchDelay);
 });
 
 elements.search.addEventListener("focus", () => {
@@ -2996,6 +3027,7 @@ elements.search.addEventListener("focus", () => {
 });
 
 elements.search.addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.isComposing) { event.preventDefault(); applySearchInput(); return; }
   if (
     event.key === "Escape" &&
     state.view === "people" &&
@@ -3057,8 +3089,7 @@ elements.next.addEventListener("click", () => {
 });
 
 addEventListener("hashchange", () => {
-  bodySearchWork.generation += 1;
-  setBodySearchProgress(false);
+  cancelSearch();
   parseHash();
   searchMessageBodies();
   render();
@@ -3067,6 +3098,13 @@ addEventListener("hashchange", () => {
 
 elements.settingsButton.addEventListener("click", () => {
   elements.settingsDialog.showModal();
+});
+
+elements.searchDelaySetting.addEventListener("change", () => {
+  const delay = Number(elements.searchDelaySetting.value);
+  state.searchDelay = SEARCH_DELAYS.includes(delay) ? delay : DEFAULT_SEARCH_DELAY;
+  saveSettings();
+  if (searchTimer !== null) { clearTimeout(searchTimer); searchTimer = setTimeout(applySearchInput,state.searchDelay); }
 });
 
 elements.pageSizeSetting.addEventListener("change", () => {

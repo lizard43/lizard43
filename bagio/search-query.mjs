@@ -1,4 +1,4 @@
-// BAGIO advanced query parser — v20261216-0002
+// BAGIO advanced query parser — v20261216-0003
 const fields = new Set(["from", "subject", "body", "id", "after", "before"]);
 function tokens(source) {
   const out = [];
@@ -32,7 +32,7 @@ function tokens(source) {
       if (c === "\\" && i < source.length) value += source[i++];
       else value += c;
     }
-    out.push({ type: /^(AND|OR|NOT)$/.test(value) ? value : "TERM", value, pos });
+    out.push({ type: /^(AND|OR|NOT)$/i.test(value) ? value.toUpperCase() : "TERM", value, pos });
   }
   return out;
 }
