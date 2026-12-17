@@ -1,5 +1,5 @@
 // Filename: loader.js
-// Version: 20260922-012930
+// Version: v20261216-0002
 
 (() => {
   "use strict";
@@ -18,7 +18,7 @@
 
   const application = document.createElement("script");
   application.src = `archive.js?v=${refreshVersion}`;
-  application.defer = true;
+  application.type = 'module';
   document.head.appendChild(application);
 
   window.setTimeout(revealPage, 1500);
