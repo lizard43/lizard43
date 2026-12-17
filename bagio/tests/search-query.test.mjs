@@ -50,3 +50,15 @@ test('empty query', () => {
   assert.equal(parseQuery('  '),null);
   assert.equal(evaluateQuery(null,message,undefined),true);
 });
+
+test('case-insensitive operators and quoted literal operators', () => {
+  for (const query of ['Contest and byte','Contest AND byte','Contest And Byte','contest byte']) {
+    assert.equal(run(query,'contest byte'),true);
+    assert.equal(run(query,'contest only'),false);
+    assert.deepEqual(positiveTerms(parseQuery(query)),['contest','byte']);
+  }
+  assert.equal(run('contest or competition',''),true);
+  assert.equal(run('ROM not basic','BASIC'),false);
+  assert.equal(run('"and"','bread and butter'),true);
+  assert.equal(run('"and"','bread'),false);
+});
