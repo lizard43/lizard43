@@ -1,5 +1,7 @@
 // Filename: archive.js
-// Version: 20260922-022526
+// Version: v20261216-0002
+import { parseQuery, positiveTerms, requiresBody } from './search-query.mjs?v=20261216-0002';
+import { evaluateQuery } from './search-engine.mjs?v=20261216-0002';
 
 "use strict";
 
@@ -40,6 +42,10 @@ const state = {
   previewNumber: null,
   searchBodies: true,
   bodySearchMatches: new Set(),
+  searchAst: null,
+  searchError: '',
+  searchIncomplete: 0,
+  searchPrepared: '',
   bodySearchSnippets: new Map(),
   threaded: true,
   threadDataAvailable: false,
@@ -410,61 +416,68 @@ function searchMatchSnippet(text, query) {
   return snippet;
 }
 
-async function searchMessageBodies() {
-  const generation = ++bodySearchWork.generation;
+function prepareSearch() {
+  state.searchPrepared = state.query;
+  state.searchError = '';
+  state.searchIncomplete = 0;
+  state.searchAst = null;
   state.bodySearchMatches = new Set();
   state.bodySearchSnippets = new Map();
-  const query = state.query.toLocaleLowerCase("en-US");
+  if (state.view !== "messages" || !state.query) return;
+  try {
+    state.searchAst = parseQuery(state.query);
+    if (!state.searchBodies && requiresBody(state.searchAst)) {
+      state.searchError = "Enable message text search to use body: queries.";
+    }
+  } catch (error) {
+    state.searchError = error.message;
+  }
+}
 
-  if (!state.searchBodies || state.view !== "messages" || !query) {
+async function searchMessageBodies() {
+  const generation = ++bodySearchWork.generation;
+  prepareSearch();
+  const ast = state.searchAst;
+  if (!state.manifest || !state.searchBodies || state.view !== "messages" || !ast || state.searchError) {
     setBodySearchProgress(false);
     return;
   }
-
-  const chunks = [
-    ...new Set(state.messages.map((message) => message.bodyChunk)),
-  ];
-  setBodySearchProgress(true, 0, chunks.length);
-
-  for (let index = 0; index < chunks.length; index += BODY_SEARCH_BATCH_SIZE) {
-    const batch = chunks.slice(index, index + BODY_SEARCH_BATCH_SIZE);
+  const chunks = new Map();
+  for (const message of state.messages) {
+    // Definitive metadata-only matches or failures need no body download.
+    if (evaluateQuery(ast, message, undefined, true) !== null) continue;
+    if (!message.bodyChunk) { state.searchIncomplete++; continue; }
+    if (!chunks.has(message.bodyChunk)) chunks.set(message.bodyChunk, []);
+    chunks.get(message.bodyChunk).push(message);
+  }
+  const names = [...chunks.keys()];
+  const terms = positiveTerms(ast);
+  setBodySearchProgress(true, 0, names.length);
+  for (let index = 0; index < names.length; index += BODY_SEARCH_BATCH_SIZE) {
+    const batch = names.slice(index, index + BODY_SEARCH_BATCH_SIZE);
     const results = await Promise.allSettled(batch.map(fetchBodyChunk));
-    if (generation !== bodySearchWork.generation) {
-      return;
-    }
-
-    for (const result of results) {
-      if (result.status !== "fulfilled") {
-        console.error(result.reason);
-        continue;
-      }
-      for (const [messageNumber, body] of Object.entries(result.value)) {
-        if (
-          String(body || "")
-            .toLocaleLowerCase("en-US")
-            .includes(query)
-        ) {
-          const number = Number(messageNumber);
-          state.bodySearchMatches.add(number);
-          state.bodySearchSnippets.set(
-            number,
-            buildBodySearchSnippet(body, query),
-          );
+    if (generation !== bodySearchWork.generation) return;
+    for (let j = 0; j < results.length; j++) {
+      const result = results[j];
+      for (const message of chunks.get(batch[j])) {
+        if (result.status !== "fulfilled" || !Object.hasOwn(result.value ?? {}, message.number)) {
+          state.searchIncomplete++;
+          continue;
+        }
+        const body = result.value[message.number];
+        if (evaluateQuery(ast, message, body ?? "", true) === true) {
+          state.bodySearchMatches.add(Number(message.number));
+          const term = terms.find(t => String(body ?? "").replace(/\s+/g," ").toLocaleLowerCase("en-US").includes(t));
+          if (term) state.bodySearchSnippets.set(Number(message.number), {text:buildBodySearchSnippet(body, term),term});
         }
       }
     }
-
-    setBodySearchProgress(
-      true,
-      Math.min(index + batch.length, chunks.length),
-      chunks.length,
-    );
+    setBodySearchProgress(true, Math.min(index + batch.length, names.length), names.length);
     renderMessages();
-    await new Promise((resolve) => requestAnimationFrame(resolve));
+    await new Promise(resolve => requestAnimationFrame(resolve));
   }
-
   if (generation === bodySearchWork.generation) {
-    setBodySearchProgress(false, chunks.length, chunks.length);
+    setBodySearchProgress(false, names.length, names.length);
     renderMessages();
   }
 }
@@ -512,12 +525,10 @@ function filteredMessages() {
   }
 
   if (state.query) {
-    const query = state.query.toLocaleLowerCase("en-US");
-    messages = messages.filter(
-      (message) =>
-        searchableMessage(message).includes(query) ||
-        (state.searchBodies &&
-          state.bodySearchMatches.has(Number(message.number))),
+    if (state.searchError || state.searchPrepared !== state.query) return [];
+    messages = messages.filter(message =>
+      evaluateQuery(state.searchAst, message, undefined, state.searchBodies) === true ||
+      (state.searchBodies && state.bodySearchMatches.has(Number(message.number)))
     );
   }
 
@@ -998,7 +1009,7 @@ function appendSearchSnippet(cell, message) {
   const snippet = state.bodySearchSnippets.get(Number(message.number));
   if (state.searchBodies && snippet) {
     cell.append(
-      searchMatchSnippet(snippet, state.query.toLocaleLowerCase("en-US")),
+      searchMatchSnippet(snippet.text, snippet.term),
     );
     return;
   }
@@ -1236,10 +1247,8 @@ function threadSummaryRow(thread) {
       state.bodySearchSnippets.has(message.number),
   );
   if (searchSnippetMessage) {
-    const snippet = searchMatchSnippet(
-      state.bodySearchSnippets.get(searchSnippetMessage.number),
-      state.query.toLocaleLowerCase("en-US"),
-    );
+    const match = state.bodySearchSnippets.get(searchSnippetMessage.number);
+    const snippet = searchMatchSnippet(match.text, match.term);
     if (searchSnippetMessage.number !== thread.root.number) {
       snippet.prepend(
         document.createTextNode(`#${searchSnippetMessage.number}: `),
@@ -1315,10 +1324,23 @@ function renderThreadedMessages() {
 }
 
 function renderMessages() {
+  if (state.searchPrepared !== state.query) prepareSearch();
   if (state.threaded && state.threadDataAvailable) {
     renderThreadedMessages();
   } else {
     renderFlatMessages();
+  }
+  elements.search.setAttribute("aria-invalid", String(Boolean(state.query && state.searchError)));
+  if (state.query && (state.searchError || bodySearchWork.running || state.searchIncomplete)) {
+    const status = document.createElement("p");
+    status.className = "empty-state";
+    status.setAttribute("role", "status");
+    status.textContent = state.searchError || (bodySearchWork.running
+      ? "Searching message text — results are provisional."
+      : "Search incomplete: " + state.searchIncomplete + " message bodies unavailable. Edit or re-enter the query to retry.");
+    const empty = elements.content.querySelector(".empty-state");
+    if (empty) empty.replaceWith(status);
+    else elements.content.prepend(status);
   }
 }
 
@@ -2894,8 +2916,8 @@ function render() {
     );
   } else {
     elements.search.placeholder = state.searchBodies
-      ? "Search number, sender, subject, or message text"
-      : "Search message number, sender, or subject";
+      ? 'Search words, "phrases", AND, OR'
+      : 'Search metadata: words, "phrases", AND, OR';
     renderMessages();
   }
 }
@@ -2946,6 +2968,7 @@ async function loadArchive() {
     `${new Date(state.manifest.newestDate).getFullYear()}`;
   updateMessageCounter();
   parseHash();
+  searchMessageBodies();
   render();
 }
 
@@ -3008,8 +3031,8 @@ elements.bodySearchButton.addEventListener("click", () => {
   state.page = 1;
   clearPreview();
   saveSettings();
-  render();
   searchMessageBodies();
+  render();
   elements.search.focus();
 });
 
@@ -3037,6 +3060,7 @@ addEventListener("hashchange", () => {
   bodySearchWork.generation += 1;
   setBodySearchProgress(false);
   parseHash();
+  searchMessageBodies();
   render();
   scrollTo({ top: 0, behavior: "auto" });
 });
@@ -3075,8 +3099,8 @@ elements.bodySearchSetting.addEventListener("change", () => {
   clearPreview();
   saveSettings();
   if (state.manifest) {
-    render();
     searchMessageBodies();
+    render();
   }
 });
 
